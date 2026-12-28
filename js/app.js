@@ -1,8 +1,11 @@
 import { CHARACTERS, CARS, MODES, MODE_MAP, defaultConfigFor } from './data.js';
 import { sfx } from './audio.js';
+import { preloadSprites } from './sprites.js';
 import { NetManager } from './net.js';
 import { InputManager } from './input.js';
 import { renderTopbar, renderHome, renderLobby, showResultsModal, hideModal, toast } from './ui.js';
+
+preloadSprites();
 
 import { createUnoMode } from './modes/uno.js';
 import { createPartyMode } from './modes/party.js';

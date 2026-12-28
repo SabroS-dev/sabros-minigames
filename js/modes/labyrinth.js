@@ -1,7 +1,9 @@
 import { CHAR_MAP } from '../data.js';
 import { sfx } from '../audio.js';
 import { escapeHtml } from '../ui.js';
-import { resolveCircleWalls, dist, setupCanvas, drawAvatarToken, makeBotTarget } from './world2d.js';
+import { resolveCircleWalls, dist, setupCanvas, makeBotTarget } from './world2d.js';
+import { drawCharSprite } from '../sprites.js';
+import { FXSystem } from '../fx.js';
 
 function generateMaze(cols, rows, cell) {
   const walls = [];
@@ -20,7 +22,6 @@ function generateMaze(cols, rows, cell) {
     grid[ny][nx] = 0;
     stack.push([nx, ny]);
   }
-  // Open a few extra loops so players can juke the monster!
   for (let i = 0; i < cols * 2; i++) {
     const rx = 1 + Math.floor(Math.random() * (cols - 2));
     const ry = 1 + Math.floor(Math.random() * (rows - 2));
@@ -42,6 +43,7 @@ export function createLabyrinthMode({ container, players, config, myId, isHost, 
   const CELL = 64;
   const totalTime = parseInt(config.duration || '120', 10);
   const keyNeed = parseInt(config.keys || '3', 10);
+  const fx = new FXSystem();
   let destroyed = false, rafId = null, lastT = performance.now(), netTick = 0;
   const remoteInputs = {};
   let sim = null;
@@ -75,11 +77,12 @@ export function createLabyrinthMode({ container, players, config, myId, isHost, 
       entities[p.id] = {
         id: p.id, name: p.name, charId: p.charId, isBot: !!p.isBot,
         color: isBeast ? '#991b1b' : (CHAR_MAP[p.charId]?.color || '#84cc16'),
-        isBeast, x: pt.x, y: pt.y, status: 'active', dashCd: 0, dashT: 0,
+        isBeast, x: pt.x, y: pt.y, flip: false, status: 'active',
+        dashCd: 0, dashT: 0, slowT: 0,
         patrol: open[Math.floor(Math.random() * open.length)]
       };
     });
-    sim = { W: maze.W, H: maze.H, walls: maze.walls, keys, exit, exitOpen: false, timeLeft: totalTime, entities, open: undefined };
+    sim = { W: maze.W, H: maze.H, walls: maze.walls, keys, exit, exitOpen: false, timeLeft: totalTime, entities };
     sim._open = open;
   }
 
@@ -107,17 +110,18 @@ export function createLabyrinthMode({ container, players, config, myId, isHost, 
       if (e.status !== 'active') return;
       if (e.dashCd > 0) e.dashCd -= dt;
       if (e.dashT > 0) e.dashT -= dt;
+      if (e.slowT > 0) e.slowT -= dt;
 
       let inp = { x: 0, y: 0, a: false };
       if (e.id === myId) inp = input.sample();
       else if (e.isBot) {
         if (e.isBeast) {
           const near = survivors.sort((a, b) => dist(e.x, e.y, a.x, a.y) - dist(e.x, e.y, b.x, b.y))[0];
-          const goal = near && dist(e.x, e.y, near.x, near.y) < 340 ? near : e.patrol;
+          const goal = near && dist(e.x, e.y, near.x, near.y) < 360 ? near : e.patrol;
           if (goal === e.patrol && dist(e.x, e.y, e.patrol.x, e.patrol.y) < 40) {
             e.patrol = sim._open[Math.floor(Math.random() * sim._open.length)];
           }
-          inp = { ...makeBotTarget(e.x, e.y, goal.x, goal.y), a: !!near && dist(e.x, e.y, near.x, near.y) < 150 };
+          inp = { ...makeBotTarget(e.x, e.y, goal.x, goal.y), a: !!near && dist(e.x, e.y, near.x, near.y) < 165 };
         } else {
           const k = sim.keys.find(x => !x.taken);
           const goal = k || sim.exit;
@@ -126,36 +130,49 @@ export function createLabyrinthMode({ container, players, config, myId, isHost, 
       } else if (remoteInputs[e.id]) inp = remoteInputs[e.id];
 
       if (inp.a && e.dashCd <= 0) {
-        e.dashT = 0.25;
-        e.dashCd = e.isBeast ? 3.2 : 4.2;
-        if (e.isBeast) sfx.roar(); else sfx.jump();
+        e.dashT = 0.28;
+        e.dashCd = e.isBeast ? 3.2 : 4.0;
+        if (e.isBeast) {
+          fx.ring(e.x, e.y, 175, '#ef4444', 5, 0.55);
+          fx.addShake(9); sfx.roar();
+          survivors.forEach(s => { if (dist(e.x, e.y, s.x, s.y) < 165) s.slowT = 1.6; });
+        } else {
+          fx.dust(e.x, e.y + 12, '#a3e635', 6); sfx.jump();
+        }
       }
-      const spd = (e.isBeast ? 168 : 158) * (e.dashT > 0 ? 1.85 : 1);
+      if (Math.abs(inp.x) > 0.1) e.flip = inp.x < 0;
+      const spd = (e.isBeast ? 168 : 158) * (e.dashT > 0 ? 1.85 : 1) * (e.slowT > 0 ? 0.58 : 1);
       const p = resolveCircleWalls(e.x + inp.x * spd * dt, e.y + inp.y * spd * dt, 16, sim.walls, sim.W, sim.H);
       e.x = p.x; e.y = p.y;
 
       if (!e.isBeast) {
         sim.keys.forEach(k => {
-          if (!k.taken && dist(e.x, e.y, k.x, k.y) < 30) { k.taken = true; sfx.coin(); }
+          if (!k.taken && dist(e.x, e.y, k.x, k.y) < 30) {
+            k.taken = true;
+            fx.burst(k.x, k.y, 18, { colors: ['#fde047', '#fff'] });
+            fx.popup(k.x, k.y - 24, '+1 🔑', '#fde047', 20);
+            sfx.coin();
+          }
         });
         sim.exitOpen = sim.keys.every(k => k.taken);
         if (sim.exitOpen && dist(e.x, e.y, sim.exit.x, sim.exit.y) < 34) {
           e.status = 'escaped';
-          sfx.win();
+          fx.confetti(sim.W, sim.H, 30); sfx.win();
         }
       } else {
         survivors.forEach(s => {
-          if (dist(e.x, e.y, s.x, s.y) < 32) { s.status = 'caught'; sfx.hit(); }
+          if (dist(e.x, e.y, s.x, s.y) < 34) {
+            s.status = 'caught';
+            fx.burst(s.x, s.y, 18, { colors: ['#ef4444', '#f97316'] });
+            fx.addShake(11); sfx.hit();
+          }
         });
       }
     });
 
     const left = ents.filter(e => !e.isBeast && e.status === 'active');
     const esc = ents.filter(e => !e.isBeast && e.status === 'escaped');
-    if (left.length === 0 || sim.timeLeft <= 0) {
-      finish(esc.length === 0);
-      sim = null;
-    }
+    if (left.length === 0 || sim.timeLeft <= 0) { finish(esc.length === 0); sim = null; }
   }
 
   function draw() {
@@ -163,6 +180,7 @@ export function createLabyrinthMode({ container, players, config, myId, isHost, 
     const now = performance.now();
     const dt = Math.min(0.05, (now - lastT) / 1000);
     lastT = now;
+    fx.update(dt);
 
     if (isHost) {
       stepHost(dt);
@@ -178,71 +196,94 @@ export function createLabyrinthMode({ container, players, config, myId, isHost, 
     }
 
     const { ctx, vw, vh } = setupCanvas(canvas);
-    ctx.fillStyle = '#090f13';
-    ctx.fillRect(0, 0, vw, vh);
+    ctx.fillStyle = '#070b10'; ctx.fillRect(0, 0, vw, vh);
 
     if (sim) {
       const scale = Math.min(vw / sim.W, vh / sim.H);
       const ox = (vw - sim.W * scale) / 2;
       const oy = (vh - sim.H * scale) / 2;
       ctx.save();
-      ctx.translate(ox, oy);
-      ctx.scale(scale, scale);
+      ctx.translate(ox, oy); ctx.scale(scale, scale);
+      fx.applyShake(ctx);
 
-      ctx.fillStyle = '#1b2630';
-      ctx.fillRect(0, 0, sim.W, sim.H);
+      // Stone dungeon floor
+      ctx.fillStyle = '#1f2937'; ctx.fillRect(0, 0, sim.W, sim.H);
+      ctx.strokeStyle = 'rgba(255,255,255,0.05)'; ctx.lineWidth = 2;
+      for (let x = 0; x <= sim.W; x += CELL) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, sim.H); ctx.stroke(); }
+      for (let y = 0; y <= sim.H; y += CELL) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(sim.W, y); ctx.stroke(); }
 
-      // Exit portal
-      ctx.beginPath();
-      ctx.arc(sim.exit.x, sim.exit.y, 26, 0, Math.PI * 2);
-      ctx.fillStyle = sim.exitOpen ? 'rgba(132,204,22,0.5)' : 'rgba(239,68,68,0.28)';
-      ctx.fill();
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = sim.exitOpen ? '#84cc16' : '#ef4444';
-      ctx.stroke();
-      ctx.font = '20px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      // Exit portal with glowing rune ring
+      ctx.save();
+      const pr = 26 + Math.sin(now * 0.008) * 3;
+      const pg = ctx.createRadialGradient(sim.exit.x, sim.exit.y, 6, sim.exit.x, sim.exit.y, pr + 20);
+      pg.addColorStop(0, sim.exitOpen ? 'rgba(132,204,22,0.8)' : 'rgba(239,68,68,0.5)');
+      pg.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = pg; ctx.beginPath(); ctx.arc(sim.exit.x, sim.exit.y, pr + 20, 0, Math.PI * 2); ctx.fill();
+      ctx.font = '26px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(sim.exitOpen ? '🚪' : '🔒', sim.exit.x, sim.exit.y);
+      ctx.restore();
 
-      // Walls
-      ctx.fillStyle = '#0f172a';
+      // 3D beveled stone walls
       sim.walls.forEach(w => {
-        ctx.fillRect(w.x, w.y, w.w, w.h);
-        ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-        ctx.strokeRect(w.x, w.y, w.w, w.h);
+        ctx.fillStyle = '#090d16'; ctx.fillRect(w.x, w.y, w.w, w.h);
+        ctx.fillStyle = '#1e293b'; ctx.fillRect(w.x + 3, w.y + 3, w.w - 6, w.h - 10);
+        ctx.fillStyle = '#334155'; ctx.fillRect(w.x + 3, w.y + 3, w.w - 6, 6);
       });
 
-      // Keys
+      // Glowing keys
       sim.keys.forEach(k => {
         if (k.taken) return;
-        ctx.font = '22px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-        ctx.fillText('🔑', k.x, k.y + Math.sin(now * 0.006) * 3);
+        const bob = Math.sin(now * 0.006 + k.id) * 4;
+        const kg = ctx.createRadialGradient(k.x, k.y, 4, k.x, k.y, 34);
+        kg.addColorStop(0, 'rgba(250,204,21,0.55)'); kg.addColorStop(1, 'rgba(250,204,21,0)');
+        ctx.fillStyle = kg; ctx.beginPath(); ctx.arc(k.x, k.y, 34, 0, Math.PI * 2); ctx.fill();
+        ctx.font = '24px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText('🔑', k.x, k.y + bob);
       });
 
-      // Entities
+      // Entities with real SVG portraits!
       Object.values(sim.entities).forEach(e => {
         if (e.status !== 'active') return;
-        drawAvatarToken(ctx, e.x, e.y, e.isBeast ? 20 : 16, e.color, e.isBeast ? '👹' : e.name.slice(0, 2).toUpperCase(), {
-          isMe: e.id === myId, name: e.name, ringColor: e.isBeast ? '#ef4444' : '#84cc16'
+        drawCharSprite(ctx, e.charId, e.x, e.y, e.isBeast ? 48 : 36, {
+          isMe: e.id === myId, flipX: e.flip,
+          ringColor: e.isBeast ? '#ef4444' : '#84cc16',
+          tint: e.isBeast ? 'rgba(185,28,28,0.28)' : null,
+          subBadge: e.isBeast ? '👹' : '',
+          emote: e.slowT > 0 ? '😱' : '',
+          name: e.name
         });
       });
 
-      // Spooky spotlight + proximity heartbeat vignette for survivors
+      // Torchlight glow + heartbeat vignette + compass arrow to next objective
       const me = sim.entities[myId];
       const beast = Object.values(sim.entities).find(e => e.isBeast);
-      if (me && !me.isBeast && beast) {
-        const d = dist(me.x, me.y, beast.x, beast.y);
-        if (d < 220) {
-          ctx.fillStyle = `rgba(220,38,38,${(1 - d / 220) * 0.25})`;
-          ctx.fillRect(0, 0, sim.W, sim.H);
+      if (me && me.status === 'active') {
+        if (!me.isBeast) {
+          const tgt = sim.keys.find(k => !k.taken) || sim.exit;
+          const a = Math.atan2(tgt.y - me.y, tgt.x - me.x);
+          const ax = me.x + Math.cos(a) * 44, ay = me.y + Math.sin(a) * 44;
+          ctx.save(); ctx.translate(ax, ay); ctx.rotate(a);
+          ctx.fillStyle = sim.exitOpen ? '#84cc16' : '#fde047';
+          ctx.beginPath(); ctx.moveTo(10, 0); ctx.lineTo(-6, -6); ctx.lineTo(-6, 6); ctx.closePath(); ctx.fill();
+          ctx.restore();
+        }
+        if (!me.isBeast && beast) {
+          const d = dist(me.x, me.y, beast.x, beast.y);
+          if (d < 240) {
+            const pulse = 0.5 + 0.5 * Math.sin(now * 0.015);
+            ctx.fillStyle = `rgba(220,38,38,${(1 - d / 240) * 0.34 * pulse})`;
+            ctx.fillRect(0, 0, sim.W, sim.H);
+          }
         }
       }
 
+      fx.draw(ctx);
       ctx.restore();
       const got = sim.keys.filter(k => k.taken).length;
       hud.innerHTML = `
         <div class="hud-pill">⏱ ${Math.max(0, Math.ceil(sim.timeLeft))}s</div>
         <div class="hud-pill ${sim.exitOpen ? 'ok' : ''}">🔑 ${got}/${keyNeed} ${sim.exitOpen ? '• ¡PORTAL ABIERTO!' : ''}</div>
-        <div class="hud-pill">${me?.isBeast ? 'Eres LA BESTIA 👹 (DASH)' : 'Escapa y recoge las llaves'}</div>
+        <div class="hud-pill">${me?.isBeast ? `👹 LA BESTIA • Rugido ${me.dashCd > 0 ? Math.ceil(me.dashCd) + 's' : 'LISTO'}` : `🏃 Dash ${me?.dashCd > 0 ? Math.ceil(me.dashCd) + 's' : 'LISTO'}`}</div>
       `;
     }
 
@@ -255,9 +296,6 @@ export function createLabyrinthMode({ container, players, config, myId, isHost, 
   return {
     onRemoteInput(fromId, inp) { remoteInputs[fromId] = inp; },
     onRemoteSnapshot(snap) { sim = snap; },
-    destroy() {
-      destroyed = true;
-      cancelAnimationFrame(rafId);
-    }
+    destroy() { destroyed = true; cancelAnimationFrame(rafId); }
   };
 }
